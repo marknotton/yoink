@@ -10,6 +10,7 @@ import { SignInDialog } from "./SignIn"
 import { extractUrls, pickChoice, runPool, type BatchQuality } from "./lib/batch"
 import { detectPlatform, isProbablyUrl, type Platform } from "./lib/platforms"
 import { buildChoices, type DownloadChoice, type Progress, type VideoInfo } from "./lib/ytdlp"
+import { resolveSection, sectionArgs, type SectionInput } from "./lib/section"
 
 const VERSION = `v${APP_VERSION}`
 const ORIGINAL_AUTHOR = "Pablo Stanley"
@@ -51,9 +52,13 @@ type Job = {
   progress?: Progress
   processing: boolean
   refreshing: boolean
+  /** only a section of the video: ffmpeg does the fetching, so there's no live progress */
+  clip?: boolean
   filepath?: string
   message?: string
 }
+
+const NO_SECTION: SectionInput & { on: boolean } = { on: false, unit: "time", from: "", to: "" }
 
 const isActive = (job: Job) => job.status === "queued" || job.status === "fetching" || job.status === "running"
 // how many batch links are looked up and downloaded at once
@@ -170,6 +175,7 @@ export default function App() {
   const [info, setInfo] = useState<VideoInfo>()
   const [choices, setChoices] = useState<DownloadChoice[]>([])
   const [selected, setSelected] = useState(0)
+  const [section, setSection] = useState(NO_SECTION)
   const [history, setHistory] = useState(loadHistory)
   const [jobs, setJobs] = useState<Job[]>([])
   const [outDir, setOutDir] = useState(() => (backend.isAndroid ? "" : (readStore(OUT_DIR_KEY) ?? "")))
@@ -432,21 +438,28 @@ export default function App() {
 
   // starting a download hands it to the list and drops you straight back to
   // the paste screen, ready for the next one
+  const resolvedSection = useMemo(() => resolveSection(section, info?.duration), [section, info?.duration])
+  const sectionBlocked = section.on && !resolvedSection.ok
+
   const startDownload = () => {
     const choice = choices[selected]
-    if (!choice) return
+    if (!choice || sectionBlocked) return
+    // a "section" covering the whole video is just a normal download
+    const clip = section.on && resolvedSection.ok && !resolvedSection.whole ? resolvedSection : undefined
+    const label = choice.kind === "audio" ? "Audio · mp3" : choice.label
     const job: Job = {
       id: newJobId(),
       url,
       title: info?.title ?? shortUrl(url),
-      label: choice.kind === "audio" ? "Audio · mp3" : choice.label,
+      label: clip ? `${label} · ${clip.label}` : label,
       kind: choice.kind,
-      choiceArgs: choice.args,
+      choiceArgs: clip ? [...choice.args, ...sectionArgs(clip.range)] : choice.args,
       infoPath: infoPathRef.current ?? null,
       login: loginRef.current,
       status: "running",
       processing: false,
       refreshing: false,
+      clip: !!clip,
     }
     setJobs((list) => [job, ...list])
     void runJob(job, job.infoPath)
@@ -592,6 +605,7 @@ export default function App() {
     runRef.current++
     setInfo(undefined)
     setChoices([])
+    setSection(NO_SECTION)
     setPlatform(undefined)
     if (!keepUrl) setUrlInput("")
     setBatchOpen(false)
@@ -787,6 +801,8 @@ export default function App() {
                 ))}
               </ul>
             </section>
+
+            <SectionCard section={section} onChange={setSection} result={resolvedSection} duration={info.duration} />
           </>
         )}
 
@@ -884,8 +900,8 @@ export default function App() {
           {phase.name === "picking" && (
             <>
               <button className="btn btn--ghost" onClick={() => reset(true)}>Back</button>
-              <button className="btn btn--primary" onClick={startDownload}>
-                <DownloadIcon /> Download
+              <button className="btn btn--primary" onClick={startDownload} disabled={sectionBlocked}>
+                <DownloadIcon /> {section.on && resolvedSection.ok && !resolvedSection.whole ? "Download section" : "Download"}
               </button>
             </>
           )}
@@ -989,11 +1005,101 @@ export default function App() {
   )
 }
 
+// ── Section: download only part of the video ─────────────────────
+function SectionCard({
+  section,
+  onChange,
+  result,
+  duration,
+}: {
+  section: SectionInput & { on: boolean }
+  onChange: (next: SectionInput & { on: boolean }) => void
+  result: ReturnType<typeof resolveSection>
+  duration?: number
+}) {
+  const set = (patch: Partial<SectionInput & { on: boolean }>) => onChange({ ...section, ...patch })
+  const percent = section.unit === "percent"
+  const knownLength = !!duration && duration > 0
+  // switching units would make "90" mean something else, so start the fields fresh
+  const setUnit = (unit: SectionInput["unit"]) => unit !== section.unit && set({ unit, from: "", to: "" })
+
+  let note = ""
+  if (!result.ok) note = result.error
+  else if (result.whole) note = "That’s the whole video."
+  else {
+    const length = result.length ? ` · ${formatDuration(result.length)} long` : ""
+    const share = result.length && knownLength ? ` · about ${Math.max(1, Math.round((result.length / duration!) * 100))}% of the video` : ""
+    note = `${result.label}${length}${share}`
+  }
+
+  return (
+    <section className="card">
+      <header className="card-header">
+        <h2 className="card-title">Section</h2>
+        <button
+          role="switch"
+          aria-checked={section.on}
+          className={`pill pill--choice${section.on ? " pill--accent" : ""}`}
+          onClick={() => set({ on: !section.on })}
+        >
+          {section.on ? "Only part" : "Whole video"}
+        </button>
+      </header>
+      {section.on && (
+        <div className="card-body">
+          <div className="seg" role="radiogroup" aria-label="Measure in">
+            <button role="radio" aria-checked={!percent} className={`pill pill--choice${!percent ? " pill--accent" : ""}`} onClick={() => setUnit("time")}>Time</button>
+            <button
+              role="radio"
+              aria-checked={percent}
+              className={`pill pill--choice${percent ? " pill--accent" : ""}`}
+              onClick={() => setUnit("percent")}
+              disabled={!knownLength}
+              title={knownLength ? undefined : "This video doesn’t say how long it is"}
+            >
+              Percent
+            </button>
+          </div>
+          <div className="field">
+            <label className="section-field">
+              <span className="meta">From</span>
+              <input
+                className="input"
+                inputMode={percent ? "decimal" : "text"}
+                placeholder={percent ? "0%" : "0:00"}
+                value={section.from}
+                onChange={(e) => set({ from: e.target.value })}
+              />
+            </label>
+            <label className="section-field">
+              <span className="meta">To</span>
+              <input
+                className="input"
+                inputMode={percent ? "decimal" : "text"}
+                placeholder={percent ? "100%" : knownLength ? formatDuration(duration!) : "end"}
+                value={section.to}
+                onChange={(e) => set({ to: e.target.value })}
+              />
+            </label>
+          </div>
+          <p className={`note${result.ok ? "" : " note--error"}`}>{note}</p>
+          <p className="meta">
+            {percent
+              ? "e.g. 90 to 100 for the last 10%. Format sizes above are for the whole video."
+              : "Type 1:30:00, 90m or 5400. Leave To empty for the end. Format sizes above are for the whole video."}
+          </p>
+        </div>
+      )}
+    </section>
+  )
+}
+
 // ── Downloads list ───────────────────────────────────────────────
 function progressText(job: Job): string {
   const { progress, processing, refreshing } = job
   if (processing) return "Processing…"
-  if (!progress) return refreshing ? "Link expired — grabbing a fresh one…" : "Starting…"
+  if (!progress && refreshing) return "Link expired — grabbing a fresh one…"
+  if (!progress) return job.clip ? "Cutting out the section…" : "Starting…"
   const percent = progress.totalBytes ? Math.min(1, progress.downloadedBytes / progress.totalBytes) : 0
   const parts = progress.totalParts > 1 ? `part ${progress.part + 1}/${progress.totalParts}` : ""
   return progress.totalBytes
@@ -1058,7 +1164,7 @@ function JobRow({
         </div>
       </div>
       {job.status === "running" && (
-        <div className="progress"><div className="progress__fill" style={{ width: `${percent * 100}%` }} /></div>
+        <div className={`progress${job.clip && !job.progress && !job.processing ? " progress--busy" : ""}`}><div className="progress__fill" style={{ width: `${percent * 100}%` }} /></div>
       )}
     </li>
   )

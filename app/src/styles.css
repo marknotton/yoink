@@ -383,3 +383,11 @@ li:last-child.job { border-bottom: 0; }
 .callout--warning .meta { display: block; margin-top: 2px; color: var(--text-2); }
 
 .paste-link { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+
+/* ── Section (download part of a video) ─────────────────────── */
+.section-field { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.section-field .input { flex: none; }
+.pill--choice:disabled { opacity: 0.45; pointer-events: none; }
+/* clips come from ffmpeg with no byte counts, so the bar just shows it's busy */
+.progress--busy .progress__fill { width: 30% !important; animation: progress-busy 1.4s ease-in-out infinite; }
+@keyframes progress-busy { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
