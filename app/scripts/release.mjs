@@ -2,7 +2,7 @@
 // Bump, build, sign, write latest.json and publish a GitHub Release.
 //
 //   node scripts/release.mjs [patch|minor|major|current] [--targets=mac,android]
-//        [--notes="..."] [--dry-run] [--no-build] [--no-publish]
+//        [--notes="..."] [--dry-run] [--no-build] [--no-publish] [--add-to-release]
 //
 // GitHub Releases is the only distribution channel. latest.json, attached to
 // every release, is the single source of truth every client reads.
@@ -34,6 +34,10 @@ const targets = (option("targets") ?? "mac,android").split(",").map((t) => t.tri
 const DRY = flag("dry-run")
 const NO_BUILD = flag("no-build")
 const NO_PUBLISH = flag("no-publish")
+// Add this build's files to a release that already exists (CI: the Android job joins the macOS job's release)
+const ADD = flag("add-to-release")
+// On a GitHub Actions runner: fresh checkout, GITHUB_TOKEN instead of a personal login
+const CI = process.env.GITHUB_ACTIONS === "true"
 
 const fail = (message) => {
   console.error(`\n✗ ${message}\n`)
@@ -86,10 +90,15 @@ const wantsMac = targets.includes("mac")
 const wantsAndroid = targets.includes("android")
 
 let ghUser = ""
-try {
-  ghUser = read("gh", ["api", "user", "-q", ".login"])
-} catch {
-  fail("The GitHub CLI isn't signed in. Run: gh auth login")
+if (CI) {
+  // the workflow's token can't call /user, and it's scoped to this repo anyway
+  ghUser = REPO.split("/")[0]
+} else {
+  try {
+    ghUser = read("gh", ["api", "user", "-q", ".login"])
+  } catch {
+    fail("The GitHub CLI isn't signed in. Run: gh auth login")
+  }
 }
 // Several accounts can be signed in at once, but only the active one publishes.
 // Releasing from the wrong one is easy to do and annoying to undo.
@@ -101,7 +110,7 @@ if (ghUser.toLowerCase() !== owner.toLowerCase()) {
 
 // The release commit only adds the version files. Anything else uncommitted
 // would be missing from the tagged source, so insist on a clean tree.
-if (!NO_PUBLISH && !DRY) {
+if (!NO_PUBLISH && !DRY && !CI) {
   let dirty = ""
   try {
     dirty = read("git", ["status", "--porcelain", "--untracked-files=no"])
@@ -118,7 +127,9 @@ try {
 } catch {
   // not found is what we want
 }
-if (releaseExists && !NO_BUILD) fail(`${tag} already exists on GitHub. Bump the version, or use --no-build to re-publish its files.`)
+if (releaseExists && !NO_BUILD && !ADD) fail(`${tag} already exists on GitHub. Bump the version, or use --no-build to re-publish its files.`)
+if (ADD && !releaseExists) fail(`--add-to-release needs ${tag} to exist already.`)
+if (ADD && bump !== "current") fail("--add-to-release only makes sense with the version already bumped: use “current”.")
 
 const conf = JSON.parse(fs.readFileSync(CONF, "utf8"))
 if (conf.plugins?.updater?.endpoints?.[0] !== MANIFEST_URL) {
@@ -311,14 +322,20 @@ if (wantsAndroid) {
 step("Writing latest.json")
 let previous = null
 try {
+  if (ADD) {
+    // Straight from the release, not the public URL: that sits behind a CDN that can still serve the
+    // previous manifest for a minute, which would silently drop the platform the other job just shipped.
+    previous = JSON.parse(read("gh", ["release", "download", tag, "--repo", REPO, "--pattern", "latest.json", "--output", "-"]))
+  } else {
   const res = await fetch(MANIFEST_URL, { headers: { "Cache-Control": "no-cache" } })
   if (res.ok) previous = await res.json()
   else console.log(`  no published manifest yet (${res.status}): this will be the first`)
+  }
 } catch (e) {
   console.warn(`  ⚠ couldn't fetch the published manifest (${e.message}). Platforms you aren't building now may be dropped!`)
   if (!DRY && !NO_PUBLISH) fail("Refusing to publish without knowing what to carry forward. Check your connection and retry.")
 }
-const notes = option("notes") ?? `Yoink ${version}`
+const notes = option("notes") || `Yoink ${version}`
 const manifest = buildManifest({ previous, built, version, notes, pubDate: new Date().toISOString() })
 const manifestPath = path.join(STAGING, "latest.json")
 if (!DRY) fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
