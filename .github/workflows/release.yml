@@ -1,0 +1,158 @@
+# Releases Yoink without needing anyone's Mac: run it from the Actions tab
+# (or `gh workflow run release.yml -f bump=minor -f notes="…"`).
+#
+# macOS builds first and publishes the release (bump commit, tag, DMG, updater
+# bundle, latest.json). Android then builds from that commit and adds its APK to
+# the same release. If Android fails you still have a working macOS release:
+# latest.json keeps a version per platform, so that's a supported state.
+#
+# One-time setup: add the secrets listed in app/docs/RELEASING.md ("Releasing from GitHub").
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      notes:
+        description: Release notes (shown in the in-app update prompt)
+        type: string
+        required: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  # the release script asks for a password on a terminal otherwise; empty is a valid password
+  TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - name: Check secrets
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          [ -n "$KEY" ] || { echo "::error::Add the TAURI_SIGNING_PRIVATE_KEY secret first (see app/docs/RELEASING.md)."; exit 1; }
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "app/src-tauri -> target"
+
+      - name: Install dependencies
+        env:
+          YARN_ENABLE_IMMUTABLE_INSTALLS: "false"
+        run: corepack enable && yarn install
+
+      - name: Put the updater key where the release script looks
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          mkdir -p src-tauri/signing
+          printf '%s' "$KEY" > src-tauri/signing/updater.key
+
+      - name: Git identity for the version-bump commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Release (macOS)
+        env:
+          BUMP: ${{ inputs.bump }}
+          NOTES: ${{ inputs.notes }}
+        run: node scripts/release.mjs "$BUMP" --targets=mac --notes="$NOTES"
+
+      - name: Read the new version
+        id: version
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
+  android:
+    needs: mac
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - name: Check secrets
+        env:
+          JKS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PW: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          [ -n "$JKS" ] && [ -n "$PW" ] || { echo "::error::Add the ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD secrets first (see app/docs/RELEASING.md)."; exit 1; }
+
+      # the commit the macOS job just pushed, which carries the bumped version
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "app/src-tauri -> target"
+
+      - name: Android SDK and NDK
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses >/dev/null || true
+          # newest NDK 30 and build-tools 37 on offer, rather than a version number that goes stale
+          LIST="$("$SDKM" --list 2>/dev/null)"
+          NDK="$(printf '%s\n' "$LIST" | grep -o 'ndk;30[0-9.]*' | sort -V | tail -1)"
+          BT="$(printf '%s\n' "$LIST" | grep -o 'build-tools;37[0-9.]*' | sort -V | tail -1)"
+          [ -n "$NDK" ] && [ -n "$BT" ] || { echo "::error::Couldn't find NDK 30 / build-tools 37 in sdkmanager."; exit 1; }
+          "$SDKM" "platforms;android-37" "$BT" "$NDK"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/${NDK#ndk;}" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        env:
+          YARN_ENABLE_IMMUTABLE_INSTALLS: "false"
+        run: corepack enable && yarn install
+
+      - name: Put the Android keystore where the build looks
+        env:
+          JKS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PW: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          mkdir -p src-tauri/signing
+          printf '%s' "$JKS" | base64 --decode > src-tauri/signing/yoink.jks
+          printf 'storeFile=yoink.jks\nstorePassword=%s\nkeyAlias=yoink\nkeyPassword=%s\n' "$PW" "$PW" > src-tauri/signing/keystore.properties
+
+      - name: Release (Android)
+        env:
+          NOTES: ${{ inputs.notes }}
+        run: node scripts/release.mjs current --targets=android --add-to-release --notes="$NOTES"

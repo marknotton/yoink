@@ -71,6 +71,33 @@ is only ever told about its own newer builds. For the macOS entry, the script st
 when carrying it forward (the updater compares the *top-level* version, and would otherwise install an old artifact and
 then offer it again forever). The human installer link stays.
 
+## Releasing from GitHub (no Mac needed)
+
+The **Release** workflow (`.github/workflows/release.yml`) does the same job on GitHub's runners. Run it from the repo's
+Actions tab ("Run workflow": pick patch/minor/major, add notes) or:
+
+```sh
+gh workflow run release.yml -f bump=minor -f notes="What's new"
+```
+
+macOS builds first on a Mac runner and publishes the release; Android then builds on Linux from the bump commit and adds
+its APK to the same release and `latest.json`. If Android fails you still have a good macOS release (each platform
+keeps its own version in the manifest). Re-running only Android isn't a button yet: run
+`node scripts/release.mjs current --targets=android --add-to-release` from a machine that has the keystore.
+
+**Add these repo secrets once** (Settings → Secrets and variables → Actions). They're the same two secrets as above,
+moved off your Mac, so back them up first:
+
+| Secret | Value |
+| --- | --- |
+| `TAURI_SIGNING_PRIVATE_KEY` | the contents of `src-tauri/signing/updater.key` |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | its password (an empty secret is fine if it has none) |
+| `ANDROID_KEYSTORE_BASE64` | `base64 -i src-tauri/signing/yoink.jks \| pbcopy` |
+| `ANDROID_KEYSTORE_PASSWORD` | the keystore password (the store and key share one) |
+
+The workflow pushes the version-bump commit and tag to the branch it was run on, so don't run it on a protected branch
+that blocks the Actions bot.
+
 ## How the apps use it
 
 - **macOS** uses the Tauri updater: it downloads the signed `.app.tar.gz`, verifies it against the baked-in public key,
