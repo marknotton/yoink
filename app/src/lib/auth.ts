@@ -72,6 +72,15 @@ export const SITES: SignInSite[] = [
     domains: ["threads.net", "threads.com"],
   },
   {
+    id: "vimeo",
+    label: "Vimeo",
+    loginUrl: "https://vimeo.com/log_in",
+    cookieUrls: ["https://vimeo.com/", "https://player.vimeo.com/"],
+    // `vimeo` is the session cookie, only set once you're logged in
+    markers: [{ name: "vimeo" }],
+    domains: ["vimeo.com"],
+  },
+  {
     id: "youtube",
     label: "YouTube",
     loginUrl: "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F",
@@ -89,6 +98,7 @@ const HOST_TO_SITE: Array<[RegExp, string]> = [
   [/(^|\.)tiktok\.com$/, "tiktok"],
   [/(^|\.)(facebook\.com|fb\.watch)$/, "facebook"],
   [/(^|\.)threads\.(net|com)$/, "threads"],
+  [/(^|\.)vimeo\.com$/, "vimeo"],
   [/(^|\.)(youtube\.com|youtu\.be)$/, "youtube"],
 ]
 
