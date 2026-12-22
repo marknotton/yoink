@@ -7,6 +7,7 @@ const { siteForUrl, needsLogin, isSignInLink, SITES } = await loadLib("auth")
 test("finds the site whose login unlocks a link", () => {
   assert.equal(siteForUrl("https://www.reddit.com/r/x/comments/1/y/").id, "reddit")
   assert.equal(siteForUrl("https://v.redd.it/abc").id, "reddit")
+  assert.equal(siteForUrl("https://player.vimeo.com/video/1").id, "vimeo")
   assert.equal(siteForUrl("https://twitter.com/a/status/1").id, "x")
   assert.equal(siteForUrl("https://youtu.be/abc").id, "youtube")
   const other = siteForUrl("https://www.example.org/watch/1")
